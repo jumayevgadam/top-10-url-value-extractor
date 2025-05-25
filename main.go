@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,11 +14,13 @@ import (
 )
 
 const (
-	batchSize     = 1000        // number of lines to process in each batch.
-	topURLsCount  = 10          // number of top URLs to track and fixed to 10.
-	two           = 2           // constant for comparison operations.
-	initialBuffer = 64 * 1024   // initial buffer size (64KB).
-	chunkSize     = 1024 * 1024 // maximum buffer size (1MB).
+	batchSize          = 1000        // number of lines to process in each batch.
+	topURLsCount       = 10          // number of top URLs to track and fixed to 10.
+	two                = 2           // constant for comparison operations.
+	initialBuffer      = 64 * 1024   // initial buffer size (64KB).
+	chunkSize          = 1024 * 1024 // maximum buffer size (1MB).
+	leftOverBufferSize = 1024
+	newLineChar        = byte(10) // ASCII value for new line.
 )
 
 // URLValue represents URL and its associated value.
@@ -77,10 +80,13 @@ func (t *TopURLs) GetTopURLs() []URLValue {
 }
 
 // processBatch processes a batch of lines and sends results to the channel.
-func processBatch(batch []string, results chan<- URLValue, wg *sync.WaitGroup) {
+func processBatch(batchData []byte, results chan<- URLValue, wg *sync.WaitGroup) {
 	defer wg.Done()
 
-	for _, line := range batch {
+	text := string(batchData)
+	lines := strings.Split(text, "\n")
+
+	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -130,7 +136,7 @@ func main() {
 	fmt.Fprintln(os.Stdout, "number of available threads: ", maxWorkers)
 
 	// Channels for batch processing.
-	batches := make(chan []string, maxWorkers)
+	batches := make(chan []byte, maxWorkers)
 	results := make(chan URLValue, batchSize)
 
 	var workersWG, resultWG sync.WaitGroup
@@ -163,56 +169,43 @@ func main() {
 
 	// read file in chunks.
 	readBuffer := make([]byte, chunkSize)
-	currentBatch := make([]string, 0, batchSize)
-	remainder := "" // store partial line between chunks.
+	leftOverBuffer := make([]byte, leftOverBufferSize)
+	leftOverSize := 0 // store partial line between chunks.
 
 	for {
 		// read next chunk from file.
 		n, err := file.Read(readBuffer)
-		if n > 0 {
-			// combine remainder with new data and split into lines.
-			data := remainder + string(readBuffer[:n])
-			lines := strings.Split(data, "\n")
-			// if not EOF, save last partial line as remainder.
-			if err != io.EOF {
-				remainder = lines[len(lines)-1]
-				lines = lines[:len(lines)-1]
-			} else {
-				remainder = "" // no remainder on EOF.
-			}
-			// process complete lines.
-			for _, line := range lines {
-				line = strings.TrimSpace(line)
-				if line == "" {
-					continue
-				}
-
-				currentBatch = append(currentBatch, line)
-				if len(currentBatch) >= batchSize {
-					batchCopy := make([]string, len(currentBatch))
-					copy(batchCopy, currentBatch)
-					batches <- batchCopy
-
-					currentBatch = currentBatch[:0]
-				}
-			}
-		}
-
-		if err == io.EOF {
-			break
-		}
-
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "error reading file: %v\n", err.Error())
-			return
+			if errors.Is(err, io.EOF) {
+				break
+			}
+
+			fmt.Fprintf(os.Stderr, "error reading file: %v", err.Error())
 		}
+		m := 0
+
+		for i := n - 1; i >= 0; i-- {
+			if readBuffer[i] == newLineChar { // Newline character.
+				m = i
+				break
+			}
+		}
+
+		// create dataChunk with leftOver from previous chunk.
+		dataChunk := make([]byte, m+leftOverSize)
+		copy(dataChunk, leftOverBuffer[:leftOverSize])
+		copy(dataChunk[leftOverSize:], readBuffer[:m])
+		// save leftOver for next iteration.
+		copy(leftOverBuffer, readBuffer[m+1:n])
+		leftOverSize = n - m - 1
+		batches <- dataChunk
 	}
 
-	// Process remaining lines.
-	if len(currentBatch) > 0 {
-		batchCopy := make([]string, len(currentBatch))
-		copy(batchCopy, currentBatch)
-		batches <- batchCopy
+	// Process remaining leftOver data.
+	if leftOverSize > 0 {
+		finalChunk := make([]byte, leftOverSize)
+		copy(finalChunk, leftOverBuffer[:leftOverSize])
+		batches <- finalChunk
 	}
 
 	// Close channels and wait for completion.
