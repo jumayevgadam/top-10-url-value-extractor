@@ -1,8 +1,8 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"sort"
@@ -17,7 +17,7 @@ const (
 	topURLsCount  = 10          // number of top URLs to track and fixed to 10.
 	two           = 2           // constant for comparison operations.
 	initialBuffer = 64 * 1024   // initial buffer size (64KB).
-	bufferSize    = 1024 * 1024 // maximum buffer size (1MB).
+	chunkSize     = 1024 * 1024 // maximum buffer size (1MB).
 )
 
 // URLValue represents URL and its associated value.
@@ -161,25 +161,50 @@ func main() {
 		}
 	}()
 
-	// Create scanner with larger buffer for better performance.
-	scanner := bufio.NewScanner(file)
-	buf := make([]byte, 0, initialBuffer)
-	scanner.Buffer(buf, bufferSize) // use 1MB buffer.
-
-	// Read file in batches.
+	// read file in chunks.
+	readBuffer := make([]byte, chunkSize)
 	currentBatch := make([]string, 0, batchSize)
+	remainder := "" // store partial line between chunks.
 
-	for scanner.Scan() {
-		currentBatch = append(currentBatch, scanner.Text())
+	for {
+		// read next chunk from file.
+		n, err := file.Read(readBuffer)
+		if n > 0 {
+			// combine remainder with new data and split into lines.
+			data := remainder + string(readBuffer[:n])
+			lines := strings.Split(data, "\n")
+			// if not EOF, save last partial line as remainder.
+			if err != io.EOF {
+				remainder = lines[len(lines)-1]
+				lines = lines[:len(lines)-1]
+			} else {
+				remainder = "" // no remainder on EOF.
+			}
+			// process complete lines.
+			for _, line := range lines {
+				line = strings.TrimSpace(line)
+				if line == "" {
+					continue
+				}
 
-		if len(currentBatch) >= batchSize {
-			// Send batch for processing.
-			batchCopy := make([]string, len(currentBatch))
-			copy(batchCopy, currentBatch)
-			batches <- batchCopy
+				currentBatch = append(currentBatch, line)
+				if len(currentBatch) >= batchSize {
+					batchCopy := make([]string, len(currentBatch))
+					copy(batchCopy, currentBatch)
+					batches <- batchCopy
 
-			// Reset batch slice and keep capacity.
-			currentBatch = currentBatch[:0]
+					currentBatch = currentBatch[:0]
+				}
+			}
+		}
+
+		if err == io.EOF {
+			break
+		}
+
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error reading file: %v\n", err.Error())
+			return
 		}
 	}
 
@@ -196,12 +221,6 @@ func main() {
 	close(results)
 	resultWG.Wait() // Wait for result collection to complete.
 
-	// Check for scanner errors.
-	if err := scanner.Err(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error reading file: %v\n", err)
-		return
-	}
-
 	// Print top 10 URLs.
 	topResults := topURLs.GetTopURLs()
 	for _, uv := range topResults {
@@ -209,5 +228,5 @@ func main() {
 	}
 
 	elapsed := time.Since(startTime)
-	fmt.Fprintf(os.Stdout, "\nExection time: %s\n", elapsed)
+	fmt.Fprintf(os.Stdout, "\nExection time: %.3f\n", elapsed.Seconds())
 }
